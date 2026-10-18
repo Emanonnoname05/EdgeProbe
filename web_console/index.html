@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <title>EdgeProbe · 跨平台多协议设备联调与实时波形上位机</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: "Microsoft YaHei", system-ui, sans-serif; background: #0f172a; color: #e2e8f0; height: 100vh; display: flex; flex-direction: column; }
+    header { background: #1e293b; border-bottom: 1px solid #334155; padding: 10px 18px; display: flex; justify-content: space-between; align-items: center; }
+    header h1 { font-size: 16px; color: #38bdf8; }
+    header .controls { display: flex; gap: 10px; align-items: center; }
+    select, input, button { background: #0f172a; color: #e2e8f0; border: 1px solid #475569; border-radius: 5px; padding: 5px 10px; font-size: 13px; }
+    button { background: #0284c7; border-color: #0284c7; cursor: pointer; font-weight: 600; }
+    button.green { background: #059669; border-color: #059669; }
+    button.gray { background: #334155; border-color: #475569; }
+    main { flex: 1; display: grid; grid-template-columns: 300px 1fr 300px; gap: 10px; padding: 10px; overflow: hidden; }
+    .panel { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 12px; display: flex; flex-direction: column; gap: 10px; overflow: auto; }
+    .panel h2 { font-size: 13.5px; color: #94a3b8; border-bottom: 1px solid #334155; padding-bottom: 6px; }
+    canvas { width: 100%; height: 280px; background: #090d16; border: 1px solid #334155; border-radius: 6px; }
+    .log-box { flex: 1; background: #090d16; border: 1px solid #334155; border-radius: 6px; padding: 8px; font-family: Consolas, monospace; font-size: 12px; color: #86efac; overflow-y: auto; line-height: 1.45; }
+    .macro-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .rule-item { background: #0f172a; padding: 8px; border-radius: 5px; font-size: 12px; border-left: 3px solid #38bdf8; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>EdgeProbe v1.2 · 多协议设备联调与实时示波上位机</h1>
+    <div class="controls">
+      <select id="protoSel">
+        <option>UART 串口 (COM5 · 115200)</option>
+        <option>TCP Client (192.168.1.50:8080)</option>
+        <option>Modbus-RTU (从站 0x01)</option>
+      </select>
+      <button id="toggleSimBtn" class="green">开启 STM32 实时模拟联调</button>
+      <button id="exportCsvBtn" class="gray">导出 CSV 波形</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="panel">
+      <h2>二进制拆包规则配置 (无需改代码)</h2>
+      <div class="rule-item">帧头: <code>AA 55</code> ｜ 帧长: <code>12 Bytes</code> ｜ CRC16 校验: 开启</div>
+      <div class="rule-item" style="border-color:#38bdf8;">CH1 目标转速: Offset 4 · int16 · 小端 · ×0.01</div>
+      <div class="rule-item" style="border-color:#4ade80;">CH2 实测转速: Offset 6 · int16 · 小端 · ×0.01</div>
+      <div class="rule-item" style="border-color:#fbbf24;">CH3 航向偏差: Offset 8 · int16 · 大端 · ×0.1°</div>
+
+      <h2>快捷指令宏面板</h2>
+      <div class="macro-grid">
+        <button onclick="sendMacro('AA 55 01 01 00 00 3F A1')">小车前进 0.5m/s</button>
+        <button onclick="sendMacro('AA 55 01 01 00 00 00 00')">紧急刹车</button>
+        <button onclick="sendMacro('01 03 00 00 00 04 44 09')">Modbus 读温度/振动</button>
+        <button onclick="sendMacro('AA 55 03 02 B4 00 16 00')">下发在线 PID 参数</button>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>实时多通道波形示波器 (CH1 目标 / CH2 实测 / CH3 航向)</h2>
+      <canvas id="scope" width="760" height="280"></canvas>
+      <h2>HEX / ASCII 协议帧收发日志</h2>
+      <div id="logBox" class="log-box">等待连接设备或点击右上角“开启 STM32 实时模拟联调”...</div>
+    </section>
+
+    <section class="panel">
+      <h2>MQTT 云边桥接面板</h2>
+      <label style="font-size:12px;">Broker: <code>mqtt://127.0.0.1:1883</code> (QoS 1)</label>
+      <input id="topicInput" value="/rover/chassis/telemetry" />
+      <button onclick="publishMqtt()">一键桥接当前帧至 MQTT</button>
+      <div id="mqttLog" class="log-box" style="color:#7dd3fc;">MQTT 就绪，支持多 Topic 订阅与 Retain 保留消息。</div>
+    </section>
+  </main>
+
+  <script>
+    const canvas = document.getElementById('scope');
+    const ctx = canvas.getContext('2d');
+    const logBox = document.getElementById('logBox');
+    const mqttLog = document.getElementById('mqttLog');
+    let timer = null, t = 0;
+    const ch1 = [], ch2 = [], ch3 = [];
+
+    function appendLog(box, text) {
+      const div = document.createElement('div');
+      div.textContent = '[' + new Date().toLocaleTimeString() + '] ' + text;
+      box.appendChild(div);
+      if (box.children.length > 60) box.removeChild(box.firstChild);
+      box.scrollTop = box.scrollHeight;
+    }
+
+    function sendMacro(hex) {
+      appendLog(logBox, 'TX [HEX] >> ' + hex);
+    }
+
+    function publishMqtt() {
+      const topic = document.getElementById('topicInput').value;
+      const v = ch2.length ? ch2[ch2.length - 1].toFixed(2) : '0.00';
+      appendLog(mqttLog, 'PUB [' + topic + '] QoS=1 {"wheel_rpm":' + v + '}');
+    }
+
+    function drawScope() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.strokeStyle = '#1e293b';
+      for (let y = 40; y < canvas.height; y += 40) {
+        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(canvas.width, y); ctx.stroke();
+      }
+      const plot = (arr, color) => {
+        ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.beginPath();
+        arr.forEach((v, i) => {
+          const x = (i / 120) * canvas.width;
+          const y = canvas.height / 2 - v * 22;
+          i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+      };
+      plot(ch1, '#38bdf8'); plot(ch2, '#4ade80'); plot(ch3, '#fbbf24');
+    }
+
+    document.getElementById('toggleSimBtn').onclick = function () {
+      if (timer) {
+        clearInterval(timer); timer = null;
+        this.textContent = '开启 STM32 实时模拟联调';
+        return;
+      }
+      this.textContent = '停止模拟联调';
+      timer = setInterval(() => {
+        t += 0.12;
+        const tgt = 3.0;
+        const mea = 3.0 * (1 - Math.exp(-t * 0.4) * Math.cos(t * 2)) + (Math.random() - 0.5) * 0.15;
+        const yaw = Math.sin(t * 0.7) * 0.8;
+        ch1.push(tgt); ch2.push(mea); ch3.push(yaw);
+        if (ch1.length > 120) { ch1.shift(); ch2.shift(); ch3.shift(); }
+        drawScope();
+        if (Math.round(t * 10) % 5 === 0) {
+          appendLog(logBox, 'RX [AA 55 ...] CH1=' + tgt.toFixed(2) + ' CH2=' + mea.toFixed(2) + ' Yaw=' + yaw.toFixed(2) + '°');
+        }
+      }, 60);
+    };
+
+    document.getElementById('exportCsvBtn').onclick = () => {
+      let csv = 'sample,target_rpm,measure_rpm,yaw_deg\n';
+      ch1.forEach((v, i) => { csv += i + ',' + v.toFixed(3) + ',' + ch2[i].toFixed(3) + ',' + ch3[i].toFixed(3) + '\n'; });
+      const blob = new Blob([csv], { type: 'text/csv' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'edgeprobe_waveform.csv';
+      a.click();
+    };
+  </script>
+</body>
+</html>
