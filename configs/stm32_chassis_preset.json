@@ -1,0 +1,14 @@
+{
+  "profile": "STM32F4_Mecanum_Telemetry",
+  "transport": { "type": "serial", "baudrate": 115200 },
+  "frame": {
+    "header_hex": "AA 55",
+    "fixed_length": 12,
+    "verify_crc16_modbus": true,
+    "fields": [
+      { "name": "target_rpm", "offset": 4, "type": "int16", "big_endian": false, "scale": 0.01 },
+      { "name": "measure_rpm", "offset": 6, "type": "int16", "big_endian": false, "scale": 0.01 },
+      { "name": "yaw_deg", "offset": 8, "type": "int16", "big_endian": true, "scale": 0.1 }
+    ]
+  }
+}
